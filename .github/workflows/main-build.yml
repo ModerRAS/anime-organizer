@@ -118,6 +118,18 @@ jobs:
           Add-Content -Path $env:GITHUB_PATH -Value "$env:TEMP\protoc"
         shell: powershell
 
+      - name: Prepare target directories (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          # ort-sys 的 copy-dylibs 会把 DirectML.dll 复制到
+          # target/<triple>/release/{,examples,deps}；干净检出里 examples 目录
+          # 不存在，构建脚本会 unwrap 失败（os error 3），整个 release 构建挂掉。
+          $release = "target/${{ matrix.target }}/release"
+          foreach ($sub in @("", "examples", "deps")) {
+            New-Item -ItemType Directory -Force -Path (Join-Path $release $sub) | Out-Null
+          }
+
       - name: Build release binary
         run: cargo build --release --features "${{ matrix.features }}" --target ${{ matrix.target }}
         env:
