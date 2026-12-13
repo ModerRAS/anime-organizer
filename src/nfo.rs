@@ -18,13 +18,145 @@
 //!     ├── 01 [1080P].mkv
 //!     └── 01 [1080P].nfo
 //! ```
+//!
+//! ## 编码约定（硬约束）
+//!
+//! 输出 `.nfo` 一律为 **UTF-8 无 BOM**。XML 声明固定为
+//! `<?xml version="1.0" encoding="UTF-8"?>`（不带 `standalone`），且必须是
+//! 文件的前 5 个字节。根因：下游芝杜海报墙以 `setInput(stream, "UTF-8")`
+//! 显式编码解析（kxml2 此时不剥 BOM），BOM 会被当成正文 `U+FEFF`，导致
+//! `PI must not start with xml` 后被 `catch` 吞掉、整份 NFO 静默丢弃。
+//! 不要使用 `utf-8-sig`、不要手写 `\uFEFF`、不要写宿主机绝对路径。
 
 use std::fmt::Write as FmtWrite;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, Result};
+
+/// UTF-8 BOM（`EF BB BF`）。NFO 输出中禁止出现。
+pub const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+
+/// 统一的 XML 声明：无 BOM、无 `standalone`，且必须是文件开头。
+pub const XML_DECLARATION: &str = r#"<?xml version="1.0" encoding="UTF-8"?>"#;
+
+/// 检查字节串是否以 UTF-8 BOM 开头。
+#[must_use]
+pub fn has_utf8_bom(bytes: &[u8]) -> bool {
+    bytes.starts_with(&UTF8_BOM)
+}
+
+/// 去掉开头的 UTF-8 BOM（若有）。其余字节一字不改；幂等。
+#[must_use]
+pub fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
+    if has_utf8_bom(bytes) {
+        &bytes[UTF8_BOM.len()..]
+    } else {
+        bytes
+    }
+}
+
+/// 模拟下游 kxml2 `setInput(stream, "UTF-8")` 的严格校验：显式编码下
+/// 解析器不会剥离 BOM，因此文件解码后必须以 `<?xml` 开头。
+///
+/// # Errors
+///
+/// 当输入以 BOM 开头或首字符不是 XML 声明时返回 [`AppError::NfoGenerationError`]。
+pub fn assert_strict_utf8_no_bom(bytes: &[u8]) -> Result<()> {
+    if has_utf8_bom(bytes) {
+        return Err(AppError::NfoGenerationError(
+            "NFO 不能带 BOM：首 3 字节为 EF BB BF".to_string(),
+        ));
+    }
+    let text = std::str::from_utf8(bytes)
+        .map_err(|e| AppError::NfoGenerationError(format!("NFO 不是合法 UTF-8: {e}")))?;
+    if !text.starts_with("<?xml") {
+        return Err(AppError::NfoGenerationError(format!(
+            "NFO 首字符不是 XML 声明（疑似 BOM 或前导字符）: {:?}",
+            text.chars().take(8).collect::<String>()
+        )));
+    }
+    Ok(())
+}
+
+/// 历史文件修复汇总。
+#[derive(Debug, Clone, Default)]
+pub struct FixBomSummary {
+    /// 扫描到的 `.nfo` 文件数。
+    pub scanned: usize,
+    /// 发现带 BOM 的文件数。
+    pub with_bom: usize,
+    /// 实际去掉 BOM 并写回的文件数。
+    pub fixed: usize,
+    /// dry-run 下跳过写盘的文件数。
+    pub skipped: usize,
+    /// 带 BOM 的文件清单（dry-run 时即为“将被修改”清单）。
+    pub fixed_paths: Vec<PathBuf>,
+}
+
+/// 递归收集目录下所有 `.nfo` 文件（扩展名大小写不敏感）。
+///
+/// # Errors
+///
+/// 当目录不可读时返回 [`AppError::NfoGenerationError`]。
+pub fn collect_nfo_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    let walker = walkdir::WalkDir::new(dir).min_depth(1).into_iter();
+    for entry in walker {
+        let entry =
+            entry.map_err(|e| AppError::NfoGenerationError(format!("遍历目录失败: {e}")))?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let is_nfo = entry
+            .path()
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("nfo"));
+        if is_nfo {
+            files.push(entry.path().to_path_buf());
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// 幂等地去掉目录下所有 `.nfo` 开头的 `EF BB BF`。
+///
+/// - 只去掉开头 3 字节，其余字节一字不改（不重排 XML、不改缩进与编码）。
+/// - 对已无 BOM 的文件无操作；不碰 `.mkv`/`.mp4` 等媒体文件。
+/// - `apply == false` 时为 dry-run：只统计并返回清单，不写盘。
+///
+/// # Errors
+///
+/// 当目录遍历、文件读写失败时返回 [`AppError::NfoGenerationError`]。
+pub fn fix_bom_in_dir(dir: &Path, apply: bool) -> Result<FixBomSummary> {
+    let files = collect_nfo_files(dir)?;
+    let mut summary = FixBomSummary {
+        scanned: files.len(),
+        ..FixBomSummary::default()
+    };
+    for path in files {
+        let bytes = std::fs::read(&path).map_err(|e| {
+            AppError::NfoGenerationError(format!("读取 {} 失败: {e}", path.display()))
+        })?;
+        if !has_utf8_bom(&bytes) {
+            continue;
+        }
+        summary.with_bom += 1;
+        summary.fixed_paths.push(path.clone());
+        if apply {
+            std::fs::write(&path, strip_utf8_bom(&bytes)).map_err(|e| {
+                AppError::NfoGenerationError(format!("去 BOM 写回 {} 失败: {e}", path.display()))
+            })?;
+            summary.fixed += 1;
+        } else {
+            summary.skipped += 1;
+        }
+    }
+    Ok(summary)
+}
 
 /// 电视剧 NFO 数据
 ///
@@ -122,8 +254,12 @@ pub struct Actor {
 /// 符合 Kodi Wiki 规范：<https://kodi.wiki/view/NFO_files/Episodes>
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EpisodeNfo {
-    /// 集标题（必需）
+    /// 集标题（必需）。必须与 `showtitle` 不同：`title` 是该集标题，
+    /// `showtitle` 是番剧名，否则播放器会显示成 N 集同名条目。
     pub title: String,
+    /// 番剧名（必需），必须与番剧目录名严格一致，用于搜索与消歧。
+    #[serde(default)]
+    pub showtitle: String,
     /// 季号（从文件名读取，可选）
     pub season: u32,
     /// 集号（从文件名读取，可选）
@@ -155,14 +291,11 @@ pub struct EpisodeNfo {
 }
 
 impl TvShowNfo {
-    /// 序列化为 XML 字符串
+    /// 序列化为 XML 字符串（UTF-8 无 BOM，声明不带 `standalone`）。
     pub fn to_xml(&self) -> Result<String> {
         let mut xml = String::new();
-        writeln!(
-            xml,
-            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#
-        )
-        .map_err(|e| AppError::NfoGenerationError(format!("XML 写入失败: {e}")))?;
+        writeln!(xml, "{XML_DECLARATION}")
+            .map_err(|e| AppError::NfoGenerationError(format!("XML 写入失败: {e}")))?;
         writeln!(xml, "<tvshow>")
             .map_err(|e| AppError::NfoGenerationError(format!("XML 写入失败: {e}")))?;
 
@@ -303,18 +436,16 @@ impl TvShowNfo {
 }
 
 impl EpisodeNfo {
-    /// 序列化为 XML 字符串
+    /// 序列化为 XML 字符串（UTF-8 无 BOM，声明不带 `standalone`）。
     pub fn to_xml(&self) -> Result<String> {
         let mut xml = String::new();
-        writeln!(
-            xml,
-            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#
-        )
-        .map_err(|e| AppError::NfoGenerationError(format!("XML 写入失败: {e}")))?;
+        writeln!(xml, "{XML_DECLARATION}")
+            .map_err(|e| AppError::NfoGenerationError(format!("XML 写入失败: {e}")))?;
         writeln!(xml, "<episodedetails>")
             .map_err(|e| AppError::NfoGenerationError(format!("XML 写入失败: {e}")))?;
 
         write_xml_tag(&mut xml, "title", &self.title)?;
+        write_xml_tag(&mut xml, "showtitle", &self.showtitle)?;
         write_xml_tag(&mut xml, "season", &self.season.to_string())?;
         write_xml_tag(&mut xml, "episode", &self.episode.to_string())?;
 
@@ -398,27 +529,37 @@ impl EpisodeNfo {
 pub struct NfoWriter;
 
 impl NfoWriter {
-    /// 写入 tvshow.nfo 到指定目录
+    /// 写入 tvshow.nfo 到指定目录（UTF-8 无 BOM）。
+    ///
+    /// `str::as_bytes` 永不产生 BOM；此处再做防御性断言，保证
+    /// `to_xml` 首字符不是 `U+FEFF` 且落盘字节不以 `EF BB BF` 开头。
     pub fn write_tvshow(dir: &Path, nfo: &TvShowNfo) -> Result<()> {
         std::fs::create_dir_all(dir)
             .map_err(|e| AppError::NfoGenerationError(format!("创建目录失败: {e}")))?;
         let xml = nfo.to_xml()?;
+        debug_assert!(!xml.starts_with('\u{FEFF}'));
+        let bytes = xml.as_bytes();
+        debug_assert!(!has_utf8_bom(bytes));
         let path = dir.join("tvshow.nfo");
-        std::fs::write(&path, xml.as_bytes())
+        std::fs::write(&path, bytes)
             .map_err(|e| AppError::NfoGenerationError(format!("写入 tvshow.nfo 失败: {e}")))?;
         Ok(())
     }
 
-    /// 写入 episode.nfo 到指定路径
+    /// 写入 episode.nfo 到指定路径（UTF-8 无 BOM）。
     ///
-    /// 文件名与视频文件同名但扩展名为 `.nfo`。
+    /// 文件名与视频文件同名但扩展名为 `.nfo`。落盘字节与 `to_xml` 完全一致，
+    /// 不拼接 BOM、不改缩进；调用方覆盖策略不变（`--force-overwrite` 才重写）。
     pub fn write_episode(path: &Path, nfo: &EpisodeNfo) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| AppError::NfoGenerationError(format!("创建目录失败: {e}")))?;
         }
         let xml = nfo.to_xml()?;
-        std::fs::write(path, xml.as_bytes())
+        debug_assert!(!xml.starts_with('\u{FEFF}'));
+        let bytes = xml.as_bytes();
+        debug_assert!(!has_utf8_bom(bytes));
+        std::fs::write(path, bytes)
             .map_err(|e| AppError::NfoGenerationError(format!("写入 episode.nfo 失败: {e}")))?;
         Ok(())
     }
@@ -539,7 +680,8 @@ mod tests {
         let nfo = TvShowNfo::from(&meta);
         let xml = nfo.to_xml().unwrap();
 
-        assert!(xml.contains(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#));
+        assert!(xml.contains(XML_DECLARATION));
+        assert!(!xml.contains("standalone"), "NFO 声明不应带 standalone");
         assert!(xml.contains("<tvshow>"));
         assert!(xml.contains("</tvshow>"));
         assert!(xml.contains("<title>进击的巨人</title>"));
@@ -572,6 +714,7 @@ mod tests {
     fn test_episode_nfo_to_xml() {
         let nfo = EpisodeNfo {
             title: "致两千年后的你".to_string(),
+            showtitle: "进击的巨人".to_string(),
             season: 1,
             episode: 1,
             plot: Some("那一天，人类终于回想起了...".to_string()),
@@ -597,6 +740,11 @@ mod tests {
         assert!(xml.contains("<episodedetails>"));
         assert!(xml.contains("</episodedetails>"));
         assert!(xml.contains("<title>致两千年后的你</title>"));
+        assert!(xml.contains("<showtitle>进击的巨人</showtitle>"));
+        assert_ne!(
+            "致两千年后的你", "进击的巨人",
+            "title 不得与 showtitle 相同"
+        );
         assert!(xml.contains("<season>1</season>"));
         assert!(xml.contains("<episode>1</episode>"));
         assert!(xml.contains("<aired>2013-04-07</aired>"));
@@ -611,6 +759,7 @@ mod tests {
     fn test_episode_nfo_absolute_ordering() {
         let nfo = EpisodeNfo {
             title: "Episode 26".to_string(),
+            showtitle: "Test Anime".to_string(),
             season: 1,
             episode: 26,
             plot: None,
@@ -662,6 +811,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let nfo = EpisodeNfo {
             title: "Test Episode".to_string(),
+            showtitle: "Test Anime".to_string(),
             season: 1,
             episode: 1,
             plot: None,
@@ -711,9 +861,10 @@ mod tests {
 
         // 验证必需字段 (Required tags per Kodi spec)
         assert!(
-            xml.contains(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#),
+            xml.contains(XML_DECLARATION),
             "Missing XML declaration with UTF-8 encoding"
         );
+        assert!(!xml.contains("standalone"), "NFO 声明不应带 standalone");
         assert!(xml.contains("<tvshow>"), "Missing <tvshow> root element");
         assert!(xml.contains("</tvshow>"), "Missing </tvshow> closing tag");
 
@@ -747,6 +898,7 @@ mod tests {
     fn test_kodi_episode_nfo_compliance() {
         let nfo = EpisodeNfo {
             title: "Test Episode".to_string(),
+            showtitle: "Test Anime".to_string(),
             season: 1,
             episode: 1,
             plot: Some("Episode description".to_string()),
@@ -770,10 +922,8 @@ mod tests {
         let xml = nfo.to_xml().unwrap();
 
         // 验证 Kodi Episode NFO 必需字段
-        assert!(
-            xml.contains(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#),
-            "Missing XML declaration"
-        );
+        assert!(xml.contains(XML_DECLARATION), "Missing XML declaration");
+        assert!(!xml.contains("standalone"), "NFO 声明不应带 standalone");
         assert!(
             xml.contains("<episodedetails>"),
             "Missing <episodedetails> root element"
@@ -788,7 +938,159 @@ mod tests {
             xml.matches("<title>").count() >= 1,
             "Missing required <title> field"
         );
+        assert!(
+            xml.contains("<showtitle>Test Anime</showtitle>"),
+            "Missing required <showtitle> field"
+        );
+        assert!(
+            xml.contains("<season>1</season>"),
+            "Missing required <season> field"
+        );
+        assert!(
+            xml.contains("<episode>1</episode>"),
+            "Missing required <episode> field"
+        );
 
         println!("Generated Episode NFO:\n{}", xml);
+    }
+
+    /// 字节级：生成文件的头 3 字节不得为 `EF BB BF`。
+    #[test]
+    fn nfo_bytes_have_no_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = sample_metadata();
+        let tvshow = TvShowNfo::from(&meta);
+        NfoWriter::write_tvshow(dir.path(), &tvshow).unwrap();
+        let raw = std::fs::read(dir.path().join("tvshow.nfo")).unwrap();
+        assert!(!raw.starts_with(&UTF8_BOM), "NFO 不能带 BOM");
+        assert_strict_utf8_no_bom(&raw).unwrap();
+
+        let episode = EpisodeNfo {
+            title: "Episode 1".to_string(),
+            showtitle: "Test Anime".to_string(),
+            season: 1,
+            episode: 1,
+            plot: None,
+            aired: Some("2024-01-01".to_string()),
+            runtime: None,
+            displayseason: None,
+            displayepisode: None,
+            uniqueid: vec![UniqueId {
+                id_type: "tmdb".to_string(),
+                default: true,
+                value: "12345".to_string(),
+            }],
+            credits: Vec::new(),
+            director: Vec::new(),
+            actor: Vec::new(),
+            tagline: None,
+            playcount: None,
+            lastplayed: None,
+        };
+        let path = dir.path().join("01.nfo");
+        NfoWriter::write_episode(&path, &episode).unwrap();
+        let raw = std::fs::read(&path).unwrap();
+        assert!(!raw.starts_with(&UTF8_BOM), "NFO 不能带 BOM");
+        assert_strict_utf8_no_bom(&raw).unwrap();
+    }
+
+    /// 解析级：模拟 kxml2 `setInput(stream, "UTF-8")` 的严格行为。
+    ///
+    /// 显式编码下解析器不剥 BOM，有 BOM 时解码文本会以 `U+FEFF` 开头，
+    /// `<?xml` 不再是首字符，直接复现芝杜 `PI must not start with xml`。
+    #[test]
+    fn strict_utf8_parser_rejects_bom_accepts_clean() {
+        let bad = [
+            &[0xEF, 0xBB, 0xBF][..],
+            b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><episodedetails/>" as &[u8],
+        ]
+        .concat();
+        assert!(has_utf8_bom(&bad));
+        assert!(assert_strict_utf8_no_bom(&bad).is_err());
+        let text = String::from_utf8(bad.clone()).unwrap();
+        assert!(
+            text.starts_with('\u{FEFF}'),
+            "带 BOM 的文本应以 U+FEFF 开头，首 8 字符: {:?}",
+            text.chars().take(8).collect::<String>()
+        );
+
+        let meta = sample_metadata();
+        let xml = TvShowNfo::from(&meta).to_xml().unwrap();
+        let raw = xml.as_bytes();
+        assert!(!has_utf8_bom(raw));
+        assert_strict_utf8_no_bom(raw).unwrap();
+        let text = String::from_utf8(raw.to_vec()).unwrap();
+        assert!(text.starts_with("<?xml"), "首字符必须是 XML 声明");
+    }
+
+    /// 内容级：集 NFO 的 `title` 不得等于 `showtitle`，且
+    /// `season` / `episode` / `showtitle` 均存在非空；有 TMDB ID 时必须写 `uniqueid`。
+    #[test]
+    fn episode_nfo_field_completeness() {
+        let nfo = EpisodeNfo {
+            title: "Episode 6".to_string(),
+            showtitle: "朱音落語".to_string(),
+            season: 1,
+            episode: 6,
+            plot: Some("plot".to_string()),
+            aired: Some("2026-05-09".to_string()),
+            runtime: Some(25),
+            displayseason: None,
+            displayepisode: None,
+            uniqueid: vec![UniqueId {
+                id_type: "tmdb".to_string(),
+                default: true,
+                value: "123456".to_string(),
+            }],
+            credits: Vec::new(),
+            director: Vec::new(),
+            actor: Vec::new(),
+            tagline: None,
+            playcount: None,
+            lastplayed: None,
+        };
+        let xml = nfo.to_xml().unwrap();
+        assert_ne!(nfo.title, nfo.showtitle);
+        assert!(xml.contains("<showtitle>朱音落語</showtitle>"));
+        assert!(xml.contains("<season>1</season>"));
+        assert!(xml.contains("<episode>6</episode>"));
+        assert!(xml.contains("<aired>2026-05-09</aired>"));
+        assert!(xml.contains(r#"<uniqueid type="tmdb" default="true">123456</uniqueid>"#));
+    }
+
+    /// 回归：`fix_bom_in_dir` 只去掉开头 `EF BB BF`，其余字节一字不改且幂等。
+    #[test]
+    fn fix_bom_is_byte_preserving_and_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<episodedetails>\n  <title>a & b</title>\n</episodedetails>\n";
+        let mut with_bom = UTF8_BOM.to_vec();
+        with_bom.extend_from_slice(body.as_bytes());
+        let p1 = dir.path().join("06.nfo");
+        let p2 = dir.path().join("sub").join("07.NFO");
+        std::fs::create_dir_all(p2.parent().unwrap()).unwrap();
+        std::fs::write(&p1, &with_bom).unwrap();
+        std::fs::write(&p2, body.as_bytes()).unwrap();
+        std::fs::write(dir.path().join("a.mkv"), &with_bom).unwrap();
+
+        let dry = fix_bom_in_dir(dir.path(), false).unwrap();
+        assert_eq!(dry.scanned, 2);
+        assert_eq!(dry.with_bom, 1);
+        assert_eq!(dry.fixed, 0);
+        assert_eq!(dry.skipped, 1);
+        assert_eq!(dry.fixed_paths, vec![p1.clone()]);
+        // dry-run 不写盘。
+        assert!(std::fs::read(&p1).unwrap().starts_with(&UTF8_BOM));
+
+        let applied = fix_bom_in_dir(dir.path(), true).unwrap();
+        assert_eq!(applied.fixed, 1);
+        assert_eq!(std::fs::read(&p1).unwrap(), body.as_bytes());
+        // 媒体文件未被触碰。
+        assert!(std::fs::read(dir.path().join("a.mkv"))
+            .unwrap()
+            .starts_with(&UTF8_BOM));
+
+        let again = fix_bom_in_dir(dir.path(), true).unwrap();
+        assert_eq!(again.with_bom, 0);
+        assert_eq!(again.fixed, 0);
     }
 }

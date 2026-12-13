@@ -305,6 +305,42 @@ pub(crate) enum Commands {
     #[cfg(feature = "torrent-scraper")]
     /// 爬取 DMHY/Nyaa 的番剧种子文件名
     TorrentScrape(TorrentScrapeArgs),
+    /// NFO 维护工具（去 BOM 等）
+    Nfo(NfoArgs),
+}
+
+/// NFO 维护工具参数
+#[derive(Args, Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct NfoArgs {
+    #[command(subcommand)]
+    pub(crate) command: NfoCommands,
+}
+
+/// NFO 子命令
+#[derive(Subcommand, Debug, Clone, Serialize, Deserialize)]
+pub(crate) enum NfoCommands {
+    /// 批量去掉历史 NFO 开头的 UTF-8 BOM（默认 dry-run，加 `--apply` 才写盘）
+    FixBom(FixBomArgs),
+}
+
+impl Default for NfoCommands {
+    fn default() -> Self {
+        Self::FixBom(FixBomArgs::default())
+    }
+}
+
+/// `aniorg nfo fix-bom` 参数
+#[derive(Args, Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct FixBomArgs {
+    /// 媒体库根目录（递归扫描其下所有 `.nfo`）
+    #[arg(long, value_name = "PATH")]
+    pub(crate) target: PathBuf,
+
+    /// 实际写盘；缺省为 dry-run，只打印将被修改的文件清单
+    #[arg(long)]
+    pub(crate) apply: bool,
 }
 
 #[cfg(feature = "scraper")]

@@ -66,7 +66,10 @@ pub use layout_normalizer::{
 };
 pub use library_index::{ExtraKind, LibraryExtraRecord, LibraryIndex, LibraryIndexRecord};
 pub use metadata::AnimeMetadata;
-pub use nfo::{EpisodeNfo, NfoWriter, TvShowNfo};
+pub use nfo::{
+    assert_strict_utf8_no_bom, collect_nfo_files, fix_bom_in_dir, has_utf8_bom, strip_utf8_bom,
+    EpisodeNfo, FixBomSummary, NfoWriter, TvShowNfo, UniqueId, UTF8_BOM, XML_DECLARATION,
+};
 pub use organize_plan::organize_directory_components;
 pub use organizer::{FileOrganizer, OperationMode};
 pub use parser::{AnimeFileInfo, FilenameParser};

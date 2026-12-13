@@ -155,8 +155,11 @@ fn test_alias_to_nfo_flow() {
     assert!(nfo_path.exists(), "tvshow.nfo 应已创建");
 
     let content = std::fs::read_to_string(&nfo_path).unwrap();
-    assert!(content.contains("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"));
+    assert!(content.contains("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
+    assert!(!content.contains("standalone"));
     assert!(content.contains("<tvshow>"));
+    let raw = std::fs::read(&nfo_path).unwrap();
+    assert!(!raw.starts_with(&[0xEF, 0xBB, 0xBF]), "NFO 不能带 BOM");
 }
 
 /// 测试 WikiParser 完整解析流程
@@ -241,6 +244,7 @@ fn test_episode_nfo_generation() {
 
     let ep = EpisodeNfo {
         title: "Episode 01".to_string(),
+        showtitle: "孤独摇滚".to_string(),
         season: 1,
         episode: 1,
         plot: Some("第一集剧情".to_string()),
@@ -376,6 +380,7 @@ fn test_full_pipeline_parse_to_nfo_files() {
     // 生成 episode.nfo
     let ep = anime_organizer::nfo::EpisodeNfo {
         title: format!("Episode {}", info.episode),
+        showtitle: info.anime_name.clone(),
         season: 1,
         episode: info.episode.parse::<u32>().unwrap_or(1),
         plot: None,

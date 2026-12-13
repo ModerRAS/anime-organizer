@@ -78,7 +78,33 @@ pub(crate) fn run_command(command: Commands) -> Result<(), AppError> {
                 ))
                 .map_err(AppError::SelfUpdate)
         }
+        Commands::Nfo(args) => run_nfo(args),
     }
+}
+
+pub(crate) fn run_nfo(args: NfoArgs) -> Result<(), AppError> {
+    match args.command {
+        NfoCommands::FixBom(fix_args) => run_fix_bom(fix_args),
+    }
+}
+
+fn run_fix_bom(args: FixBomArgs) -> Result<(), AppError> {
+    let summary = anime_organizer::nfo::fix_bom_in_dir(&args.target, args.apply)?;
+    if args.apply {
+        println!(
+            "扫描 {} 个 .nfo，发现 {} 个带 BOM，已修复 {} 个",
+            summary.scanned, summary.with_bom, summary.fixed
+        );
+    } else {
+        println!(
+            "扫描 {} 个 .nfo，发现 {} 个带 BOM（dry-run，未写盘，加 --apply 才修复）",
+            summary.scanned, summary.with_bom
+        );
+    }
+    for path in &summary.fixed_paths {
+        println!("{}", path.display());
+    }
+    Ok(())
 }
 
 pub(crate) fn run_compact_artwork(
