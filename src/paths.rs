@@ -13,7 +13,7 @@ pub(crate) fn data_dir() -> PathBuf {
             .or_else(|| std::env::var_os("APPDATA"))
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
-        return root.join("anime-organizer");
+        root.join("anime-organizer")
     }
 
     #[cfg(not(windows))]
