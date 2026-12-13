@@ -2455,32 +2455,16 @@ async fn stage_root_archives(
                     );
                 }
             }
-            if font_applies(archive_name, media_name) {
-                for asset in outcome
+            // Fonts are release extras, not library assets: never upload .ttf
+            // next to episodes. Marking the archive consumed is what lets the
+            // cleanup delete a fonts-only archive once the media has moved.
+            if font_applies(archive_name, media_name)
+                && outcome
                     .assets
                     .iter()
-                    .filter(|asset| asset.kind == AssetKind::Font)
-                {
-                    if queue_upload(
-                        uploads,
-                        &group.names,
-                        asset.relative_path.clone(),
-                        asset.absolute_path.clone(),
-                        false,
-                    ) {
-                        consumed = true;
-                    } else {
-                        progress(
-                            "warning",
-                            Some(root_index + 1),
-                            Some(finished_root_count),
-                            &format!(
-                                "Skipped extracted font '{}' for '{}': name collides with a media file or another asset",
-                                asset.relative_path, media.path
-                            ),
-                        );
-                    }
-                }
+                    .any(|asset| asset.kind == AssetKind::Font)
+            {
+                consumed = true;
             }
         }
         if consumed {
