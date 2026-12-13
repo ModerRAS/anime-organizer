@@ -1794,6 +1794,7 @@ async fn build_remote_index_records(
             subtitle_paths,
             genres: Vec::new(),
             external_ids: Vec::new(),
+            episode_external_ids: Vec::new(),
             series_artwork: Vec::new(),
             episode_artwork: Vec::new(),
         });
