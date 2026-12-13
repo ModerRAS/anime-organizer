@@ -565,6 +565,69 @@ fn confirmed_external_id_merges_series_across_roots() {
 }
 
 #[test]
+fn rebuild_writes_episode_external_id_for_matched_bangumi_episodes() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path();
+    let video = target.join("Episode Id Show").join("01 [1080P].mkv");
+    fs::create_dir_all(video.parent().unwrap()).unwrap();
+    fs::write(&video, b"video").unwrap();
+
+    let mut record = LibraryIndexRecord::from_target_path(target, &video)
+        .unwrap()
+        .unwrap();
+    record.external_ids = vec![ExternalId::new(ExternalProvider::Bangumi, 545008)];
+    record.episode_external_ids = vec![ExternalId::new(ExternalProvider::Bangumi, 1_047_823)];
+
+    LibraryIndex::rebuild(target, &[record]).unwrap();
+
+    let conn = Connection::open(target.join("library.db")).unwrap();
+    let rows: Vec<(i64, String)> = conn
+        .prepare("SELECT provider, value FROM episode_external_id")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(rows, vec![(1, "1047823".to_string())]);
+
+    let series_ids: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM series_external_id WHERE provider = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(series_ids, 1);
+}
+
+#[test]
+fn metadata_refresh_keeps_episode_external_ids_without_episode_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path();
+    let video = target.join("Episode Id Refresh").join("01 [1080P].mkv");
+    fs::create_dir_all(video.parent().unwrap()).unwrap();
+    fs::write(&video, b"video").unwrap();
+
+    let mut record = LibraryIndexRecord::from_target_path(target, &video)
+        .unwrap()
+        .unwrap();
+    record.episode_external_ids = vec![ExternalId::new(ExternalProvider::Bangumi, 1_047_823)];
+    LibraryIndex::rebuild(target, &[record]).unwrap();
+
+    let records = LibraryIndex::records_for_metadata_refresh(target).unwrap();
+    assert!(records[0].episode_external_ids.is_empty());
+    LibraryIndex::refresh_metadata(target, &records).unwrap();
+
+    let conn = Connection::open(target.join("library.db")).unwrap();
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM episode_external_id", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[test]
 fn release_date_requires_a_valid_iso_calendar_date() {
     assert_eq!(
         ReleaseDate::parse_iso("2024-02-29").unwrap().to_string(),

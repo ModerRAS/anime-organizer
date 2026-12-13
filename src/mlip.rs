@@ -1,4 +1,6 @@
 use crate::title_resolver::{is_latin_title, resolve_latin_title};
+#[cfg(feature = "metadata")]
+use anime_organizer::library_index::{ExternalId, ExternalProvider};
 use anime_organizer::metadata::{
     bangumi::{BangumiEpisode, BangumiSubject},
     tmdb::TmdbTvShow,
@@ -590,6 +592,7 @@ pub(crate) fn create_episode_nfo(file: &AnimeFileInfo, meta: &AnimeMetadata) -> 
 
     EpisodeNfo {
         title: format!("Episode {}", file.episode.trim()),
+        showtitle: meta.preferred_title(),
         season: file.season_number().unwrap_or(1),
         episode: episode_number,
         plot: None,
@@ -661,6 +664,14 @@ pub(crate) fn apply_bangumi_episode_details(
     if let Some(seconds) = episode.duration_seconds.filter(|seconds| *seconds > 0) {
         record.runtime = Some(i64::from(seconds));
     }
+    // The matched episode id is what comment providers and progress sync need;
+    // keep it on the episode record so `episode_external_id` carries it.
+    record
+        .episode_external_ids
+        .retain(|id| id.provider != ExternalProvider::Bangumi);
+    record
+        .episode_external_ids
+        .push(ExternalId::new(ExternalProvider::Bangumi, episode.id));
 }
 
 #[cfg(feature = "metadata")]
@@ -1669,6 +1680,13 @@ mod tests {
         assert_eq!(record.episode_title.as_deref(), Some("第一集"));
         assert_eq!(record.episode_summary.as_deref(), Some("第一集 summary"));
         assert_eq!(record.runtime, Some(1440));
+        assert_eq!(
+            record.episode_external_ids,
+            vec![anime_organizer::library_index::ExternalId::new(
+                anime_organizer::library_index::ExternalProvider::Bangumi,
+                1_u32,
+            )]
+        );
 
         let episodes = vec![bangumi_episode(1.0, 13.0, "第十三集", 0)];
         let mut record = LibraryIndexRecord::new(
@@ -1683,6 +1701,13 @@ mod tests {
 
         assert_eq!(record.episode_title.as_deref(), Some("第十三集"));
         assert_eq!(record.runtime, None);
+        assert_eq!(
+            record.episode_external_ids,
+            vec![anime_organizer::library_index::ExternalId::new(
+                anime_organizer::library_index::ExternalProvider::Bangumi,
+                13_u32,
+            )]
+        );
     }
 
     #[test]

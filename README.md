@@ -585,6 +585,11 @@ CREATE TABLE series_external_id
 CREATE TABLE episode_external_id
 (
     episode_id  INTEGER NOT NULL,
+
+    -- provider:
+    -- 1 bangumi
+    -- 2 tmdb
+    -- 3 anidb
     provider    INTEGER NOT NULL,
     value       TEXT NOT NULL,
 

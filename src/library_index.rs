@@ -497,6 +497,7 @@ pub struct LibraryIndexRecord {
     pub subtitle_paths: Vec<String>,
     pub genres: Vec<String>,
     pub external_ids: Vec<ExternalId>,
+    pub episode_external_ids: Vec<ExternalId>,
     pub series_artwork: Vec<Artwork>,
     pub episode_artwork: Vec<Artwork>,
 }
@@ -596,6 +597,7 @@ impl LibraryIndexRecord {
             subtitle_paths: Vec::new(),
             genres: Vec::new(),
             external_ids: Vec::new(),
+            episode_external_ids: Vec::new(),
             series_artwork: Vec::new(),
             episode_artwork: Vec::new(),
         }
@@ -810,6 +812,7 @@ impl LibraryIndex {
                 subtitle_paths,
                 genres: Vec::new(),
                 external_ids: Vec::new(),
+                episode_external_ids: Vec::new(),
                 series_artwork,
                 episode_artwork,
             });
@@ -1941,6 +1944,7 @@ fn insert_record(
 
     insert_genres(conn, series_id, &record.genres)?;
     insert_external_ids(conn, series_id, &record.external_ids)?;
+    insert_episode_external_ids(conn, episode_id, &record.episode_external_ids)?;
     insert_artwork(
         conn,
         "series_artwork",
@@ -2134,6 +2138,46 @@ fn insert_external_ids(
             ],
         )
         .map_err(|e| AppError::LibraryIndexError(format!("写入 external_id 失败: {e}")))?;
+    }
+    Ok(())
+}
+
+/// Attach per-episode provider ids (episode_external_id).
+///
+/// An empty set leaves existing rows untouched so that a metadata refresh without
+/// episode lookups cannot erase ids an earlier run resolved. A provider that is
+/// present in the new set replaces every stored row for that provider, so a
+/// re-match moves the episode instead of accumulating stale ids.
+fn insert_episode_external_ids(
+    conn: &Connection,
+    episode_id: i64,
+    external_ids: &[ExternalId],
+) -> Result<()> {
+    let mut seen = HashSet::new();
+    let mut replaced = HashSet::new();
+    for external_id in external_ids
+        .iter()
+        .filter(|item| !item.value.trim().is_empty())
+    {
+        if !seen.insert((external_id.provider, external_id.value.clone())) {
+            continue;
+        }
+        let provider = external_id.provider.as_i64();
+        if replaced.insert(provider) {
+            conn.execute(
+                "DELETE FROM episode_external_id WHERE episode_id = ?1 AND provider = ?2",
+                params![episode_id, provider],
+            )
+            .map_err(|e| {
+                AppError::LibraryIndexError(format!("清理 episode external_id 失败: {e}"))
+            })?;
+        }
+        conn.execute(
+            "INSERT OR IGNORE INTO episode_external_id (episode_id, provider, value) \
+             VALUES (?1, ?2, ?3)",
+            params![episode_id, provider, external_id.value.trim()],
+        )
+        .map_err(|e| AppError::LibraryIndexError(format!("写入 episode external_id 失败: {e}")))?;
     }
     Ok(())
 }
