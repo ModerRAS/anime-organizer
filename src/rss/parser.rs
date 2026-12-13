@@ -1,6 +1,10 @@
 //! RSS 2.0 XML 解析模块
 //!
 //! 解析 RSS feed，提取 item 标题、magnet 链接、torrent URL 等信息。
+//!
+//! 除了标准 `<enclosure>`，还支持 nyaa.si 风格的 feed：`<link>` 直接指向
+//! `.torrent` 下载地址，item 内另有 `<nyaa:infoHash>`。此时优先用 infoHash
+//! 构造 magnet（省掉一次 .torrent 下载），下载地址只作兜底。
 
 use crate::error::{AppError, Result};
 use quick_xml::events::Event;
@@ -86,6 +90,9 @@ pub fn parse_rss(xml: &str) -> Result<Vec<RssItem>> {
                         current_tag = Some("pubDate".to_string());
                     } else if name == QName(b"guid") {
                         current_tag = Some("guid".to_string());
+                    } else if local_name(name.as_ref()) == b"infoHash" {
+                        // nyaa.si 用 `<nyaa:infoHash>` 暴露 BTIH，命名空间前缀不做限制
+                        current_tag = Some("infoHash".to_string());
                     } else {
                         current_tag = None;
                     }
@@ -96,8 +103,10 @@ pub fn parse_rss(xml: &str) -> Result<Vec<RssItem>> {
                 let name = e.name();
                 if name == QName(b"item") {
                     if let Some(mut builder) = current_item.take() {
-                        let link_for_magnet = builder.link.clone();
+                        let item_link = builder.link.clone();
+                        let info_hash = builder.info_hash.as_deref().and_then(normalize_info_hash);
 
+                        // 1. <enclosure>：dmhy / ani.rip 等标准 feed 走这条
                         if let Some(ref url) = current_enclosure_url {
                             if url.starts_with("magnet:?") {
                                 builder.magnet = Some(url.clone());
@@ -109,6 +118,7 @@ pub fn parse_rss(xml: &str) -> Result<Vec<RssItem>> {
                             }
                         }
 
+                        // 2. <description> 里的 magnet
                         if builder.magnet.is_none() {
                             if let Some(ref desc) = builder.description {
                                 if let Some(magnet) = extract_magnet(desc) {
@@ -117,11 +127,27 @@ pub fn parse_rss(xml: &str) -> Result<Vec<RssItem>> {
                             }
                         }
 
+                        // 3. <link> 本身就是 magnet
                         if builder.magnet.is_none() {
-                            if let Some(ref link) = link_for_magnet {
+                            if let Some(ref link) = item_link {
                                 if link.starts_with("magnet:?") {
                                     builder.magnet = Some(link.clone());
                                 }
+                            }
+                        }
+
+                        // 4. nyaa.si 风格：<link> 直接是 http(s) 的 .torrent 下载地址。
+                        //    已经拿到真 magnet 时不再记录，保持 <enclosure> 原有行为不变。
+                        if builder.magnet.is_none() && builder.torrent_url.is_none() {
+                            if let Some(ref link) = item_link {
+                                builder.torrent_url = http_torrent_url(link);
+                            }
+                        }
+
+                        // 5. <nyaa:infoHash> 兜底：能直接构造 magnet 就不必下载 .torrent
+                        if builder.magnet.is_none() {
+                            if let Some(hash) = info_hash {
+                                builder.magnet = Some(format!("magnet:?xt=urn:btih:{hash}"));
                             }
                         }
 
@@ -204,6 +230,37 @@ fn extract_magnet(text: &str) -> Option<String> {
     magnet_regex.find(text).map(|m| m.as_str().to_string())
 }
 
+/// 取出限定名的本地名（去掉 `nyaa:` 之类的命名空间前缀）
+fn local_name(raw: &[u8]) -> &[u8] {
+    match raw.iter().rposition(|&byte| byte == b':') {
+        Some(position) => &raw[position + 1..],
+        None => raw,
+    }
+}
+
+/// 是否是 http(s) 协议、且路径以 `.torrent` 结尾的下载地址
+///
+/// 非法 URL 与非 http(s) 协议一律忽略。
+fn http_torrent_url(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if !parsed.path().to_ascii_lowercase().ends_with(".torrent") {
+        return None;
+    }
+    Some(url.to_string())
+}
+
+/// 校验并规范化 40 位 hex 的 BTIH（v1 infoHash）
+fn normalize_info_hash(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.len() != 40 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(value.to_ascii_lowercase())
+}
+
 /// RSS 项构建器
 #[derive(Debug, Default)]
 struct RssItemBuilder {
@@ -212,6 +269,7 @@ struct RssItemBuilder {
     description: Option<String>,
     pub_date: Option<String>,
     guid: Option<String>,
+    info_hash: Option<String>,
     magnet: Option<String>,
     torrent_url: Option<String>,
 }
@@ -233,6 +291,9 @@ impl RssItemBuilder {
             }
             "guid" => {
                 self.guid = Some(text);
+            }
+            "infoHash" => {
+                self.info_hash = Some(text);
             }
             _ => {}
         }
@@ -492,5 +553,167 @@ mod tests {
             items[0].magnet,
             Some("magnet:?xt=urn:btih:ABCDEF1234567890".to_string())
         );
+    }
+
+    /// nyaa.si 风格 feed：无 <enclosure>，<link> 直接是 .torrent，附带 <nyaa:infoHash>
+    const NYAA_RSS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:nyaa="https://nyaa.si/xmlns/nyaa">
+  <channel>
+    <title>Nyaa - "ANiTorrent"</title>
+    <link>https://nyaa.si/?page=rss&amp;u=ANiTorrent</link>
+    <description>Nyaa RSS feed</description>
+    <item>
+      <title>[ANi] 葬送的芙莉莲 - 28 [1080P][Baha][WEB-DL][AAC AVC][CHT].mp4</title>
+      <link>https://nyaa.si/download/1234567.torrent</link>
+      <guid isPermaLink="true">https://nyaa.si/view/1234567</guid>
+      <pubDate>Mon, 01 Apr 2024 12:00:00 -0000</pubDate>
+      <nyaa:seeders>42</nyaa:seeders>
+      <nyaa:leechers>1</nyaa:leechers>
+      <nyaa:downloads>100</nyaa:downloads>
+      <nyaa:infoHash>59cb6a414cdc3b739a03eecf1cde22cbc5eb0867</nyaa:infoHash>
+      <nyaa:categoryId>1_2</nyaa:categoryId>
+      <nyaa:category>Anime - English-translated</nyaa:category>
+      <nyaa:size>1.4 GiB</nyaa:size>
+      <nyaa:trusted>No</nyaa:trusted>
+      <nyaa:remake>No</nyaa:remake>
+    </item>
+    <item>
+      <title>[SubsPlease] 鬼滅の刃 - 05 (1080p) [1F2E3D4C].mkv</title>
+      <link>https://nyaa.si/download/1234568.torrent</link>
+      <guid isPermaLink="true">https://nyaa.si/view/1234568</guid>
+      <pubDate>Mon, 01 Apr 2024 13:00:00 -0000</pubDate>
+      <nyaa:infoHash>1f2e</nyaa:infoHash>
+    </item>
+  </channel>
+</rss>"#;
+
+    #[test]
+    fn test_parse_nyaa_rss_uses_info_hash_magnet() {
+        let items = parse_rss(NYAA_RSS).expect("Failed to parse Nyaa RSS");
+
+        assert_eq!(items.len(), 2);
+
+        // 合法 infoHash -> 直接构造 magnet（省一次 .torrent 下载），下载地址同时保留兜底
+        assert_eq!(
+            items[0].magnet,
+            Some("magnet:?xt=urn:btih:59cb6a414cdc3b739a03eecf1cde22cbc5eb0867".to_string())
+        );
+        assert_eq!(
+            items[0].torrent_url,
+            Some("https://nyaa.si/download/1234567.torrent".to_string())
+        );
+        assert_eq!(
+            items[0].guid,
+            Some("https://nyaa.si/view/1234567".to_string())
+        );
+
+        // infoHash 非法（不足 40 位 hex）-> 不构造 magnet，退回 .torrent 下载地址
+        assert!(items[1].magnet.is_none());
+        assert_eq!(
+            items[1].torrent_url,
+            Some("https://nyaa.si/download/1234568.torrent".to_string())
+        );
+    }
+
+    #[test]
+    fn test_parse_nyaa_rss_titles_preserve_utf8() {
+        let items = parse_rss(NYAA_RSS).expect("Failed to parse Nyaa RSS");
+
+        assert_eq!(
+            items[0].title,
+            "[ANi] 葬送的芙莉莲 - 28 [1080P][Baha][WEB-DL][AAC AVC][CHT].mp4"
+        );
+        assert_eq!(
+            items[1].title,
+            "[SubsPlease] 鬼滅の刃 - 05 (1080p) [1F2E3D4C].mkv"
+        );
+    }
+
+    #[test]
+    fn test_parse_rss_link_torrent_without_info_hash() {
+        let rss = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Torrent Link Only</title>
+    <item>
+      <title>Episode 01</title>
+      <link>https://nyaa.si/download/999.torrent</link>
+      <guid isPermaLink="true">https://nyaa.si/view/999</guid>
+    </item>
+  </channel>
+</rss>"#;
+
+        let items = parse_rss(rss).expect("Failed to parse RSS");
+        assert_eq!(items.len(), 1);
+        assert!(items[0].magnet.is_none());
+        assert_eq!(
+            items[0].torrent_url,
+            Some("https://nyaa.si/download/999.torrent".to_string())
+        );
+    }
+
+    #[test]
+    fn test_parse_rss_link_web_page_is_not_torrent_url() {
+        let rss = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Ordinary Links</title>
+    <item>
+      <title>详情页</title>
+      <link>https://nyaa.si/view/123</link>
+    </item>
+    <item>
+      <title>非 http(s) 协议</title>
+      <link>ftp://nyaa.si/download/123.torrent</link>
+    </item>
+    <item>
+      <title>非法 URL</title>
+      <link>not a url.torrent</link>
+    </item>
+  </channel>
+</rss>"#;
+
+        let items = parse_rss(rss).expect("Failed to parse RSS");
+        assert_eq!(items.len(), 3);
+        for item in &items {
+            assert!(
+                item.torrent_url.is_none(),
+                "unexpected torrent_url for {}",
+                item.title
+            );
+            assert!(
+                item.magnet.is_none(),
+                "unexpected magnet for {}",
+                item.title
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_rss_enclosure_magnet_beats_info_hash() {
+        let rss = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:nyaa="https://nyaa.si/xmlns/nyaa">
+  <channel>
+    <title>Magnet Wins</title>
+    <item>
+      <title>Episode 01</title>
+      <link>https://nyaa.si/download/777.torrent</link>
+      <nyaa:infoHash>59cb6a414cdc3b739a03eecf1cde22cbc5eb0867</nyaa:infoHash>
+      <enclosure url="magnet:?xt=urn:btih:d41d8cd98f00b204e9800998ecf8427e&amp;tr=https%3A%2F%2Ftracker.example" type="application/x-bittorrent"/>
+    </item>
+  </channel>
+</rss>"#;
+
+        let items = parse_rss(rss).expect("Failed to parse RSS");
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].magnet,
+            Some(
+                "magnet:?xt=urn:btih:d41d8cd98f00b204e9800998ecf8427e&tr=https%3A%2F%2Ftracker.example"
+                    .to_string()
+            )
+        );
+        // enclosure 的 magnet 已经可用，不再记录 .torrent 下载地址（与旧行为一致）
+        assert!(items[0].torrent_url.is_none());
     }
 }
