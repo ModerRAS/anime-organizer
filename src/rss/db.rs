@@ -874,6 +874,27 @@ impl RssDatabase {
             .map_err(|error| AppError::MetadataFetchError(format!("提交下载任务失败: {error}")))
     }
 
+    /// Return the subscription that already submitted the given v1 BTIH.
+    ///
+    /// The earliest matching task wins so a later subscriber sees the original
+    /// owner. BTIH values are compared case-insensitively and trimmed, because
+    /// recorded values may carry either hex casing; an empty hash never owns
+    /// anything (v2-only or hash-less magnets are not deduplicated).
+    pub fn info_hash_owner(&self, info_hash: &str) -> Result<Option<i64>> {
+        let info_hash = info_hash.trim();
+        if info_hash.is_empty() {
+            return Ok(None);
+        }
+        self.conn
+            .query_row(
+                "SELECT subscription_id FROM download_tasks WHERE lower(trim(info_hash)) = lower(?1) ORDER BY id ASC LIMIT 1",
+                params![info_hash],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| AppError::MetadataFetchError(format!("查询 BTIH 归属失败: {e}")))
+    }
+
     /// Return whether a previously submitted item still lacks the v1 BTIH
     /// needed to correlate it with one CloudDrive offline task.
     pub fn download_task_needs_correlation(
@@ -1458,6 +1479,59 @@ mod tests {
         );
         assert_eq!(task.status.as_deref(), Some("completed"));
         assert!(task.completed_at.is_some());
+    }
+
+    #[test]
+    fn info_hash_owner_is_case_insensitive_and_skips_empty_hashes() {
+        let temp_dir = tempdir().unwrap();
+        let db = RssDatabase::new(&temp_dir.path().join("test.db")).unwrap();
+        let first = db
+            .add_subscription("https://example.com/first.xml", None, "/first", 300)
+            .unwrap();
+        let second = db
+            .add_subscription("https://example.com/second.xml", None, "/second", 300)
+            .unwrap();
+
+        // Nothing recorded yet, and an absent hash never owns anything.
+        assert_eq!(db.info_hash_owner("").unwrap(), None);
+        assert_eq!(db.info_hash_owner("   ").unwrap(), None);
+        assert_eq!(
+            db.info_hash_owner("abcdef1234567890abcdef1234567890abcdef12")
+                .unwrap(),
+            None
+        );
+
+        db.record_submitted_item(
+            first,
+            "first-item",
+            "First Episode",
+            Some("ABCDEF1234567890ABCDEF1234567890ABCDEF12"),
+        )
+        .unwrap();
+        assert_eq!(
+            db.info_hash_owner("abcdef1234567890abcdef1234567890abcdef12")
+                .unwrap(),
+            Some(first)
+        );
+        assert_eq!(
+            db.info_hash_owner("ABCDEF1234567890ABCDEF1234567890ABCDEF12")
+                .unwrap(),
+            Some(first)
+        );
+
+        // An uncorrelated task (no BTIH) never becomes an owner.
+        db.record_submitted_item(second, "second-item", "Second Episode", None)
+            .unwrap();
+        assert_eq!(
+            db.info_hash_owner("abcdef1234567890abcdef1234567890abcdef12")
+                .unwrap(),
+            Some(first)
+        );
+        assert_eq!(
+            db.info_hash_owner("f2b7e10f3dcfd3d4f24f9f3ce9eddd27d7782e8b")
+                .unwrap(),
+            None
+        );
     }
 
     #[test]

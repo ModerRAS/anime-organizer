@@ -47,6 +47,7 @@ impl RssProcessor {
         }
 
         let mut submitted = 0;
+        let mut deduplicated = 0;
         let mut failed = 0;
         let mut first_error = None;
 
@@ -68,8 +69,11 @@ impl RssProcessor {
                 continue;
             }
 
-            match self.resolve_and_submit(item, target_folder, verbose).await {
-                Ok(info_hash) => {
+            match self
+                .resolve_and_submit(db, subscription_id, item, target_folder, verbose)
+                .await
+            {
+                Ok(SubmitOutcome::Submitted(info_hash)) => {
                     db.record_submitted_item(
                         subscription_id,
                         &item_hash,
@@ -79,12 +83,29 @@ impl RssProcessor {
                     submitted += 1;
                     info!("已提交: {}", item.title);
                 }
+                Ok(SubmitOutcome::Deduplicated { info_hash, owner }) => {
+                    // Another subscription already created the CloudDrive
+                    // offline task for this BTIH. Record only the processed
+                    // item so this subscription never resubmits the stream,
+                    // and never add a download task: the original owner keeps
+                    // tracking (and organizing) that remote download.
+                    db.mark_item_processed(subscription_id, &item_hash, &item.title)?;
+                    deduplicated += 1;
+                    info!(
+                        "跳过（BTIH {info_hash} 已由订阅 {owner} 提交）: {}",
+                        item.title
+                    );
+                }
                 Err(e) => {
                     warn!("处理失败 '{}': {e}", item.title);
                     failed += 1;
                     first_error.get_or_insert_with(|| format!("'{}': {e}", item.title));
                 }
             }
+        }
+
+        if verbose && deduplicated > 0 {
+            info!("{} 个条目因 BTIH 已在其他订阅提交而跳过", deduplicated);
         }
 
         if let Some(error) = first_error {
@@ -142,23 +163,56 @@ impl RssProcessor {
         )))
     }
 
+    /// Resolve one item into a CloudDrive submission, skipping a torrent that
+    /// another subscription already handed to CloudDrive.
+    ///
+    /// Deduplication is keyed on the normalized v1 BTIH and happens after the
+    /// magnet is known but *before* `add_offline_files`, so the same torrent
+    /// arriving through a second RSS feed creates exactly one offline task.
+    /// Items without a valid v1 BTIH (v2-only or bare magnets) are submitted
+    /// unchanged, as are items already handled by this subscription's own
+    /// `item_hash` check.
     async fn resolve_and_submit(
         &self,
+        db: &RssDatabase,
+        subscription_id: i64,
         item: &RssItem,
         target_folder: &str,
         verbose: bool,
-    ) -> Result<Option<String>> {
+    ) -> Result<SubmitOutcome> {
         let magnet = self.resolve_magnet(item, verbose).await?;
+        let info_hash = normalize_magnet_info_hash(&magnet);
+
+        if let Some(info_hash) = info_hash.as_deref() {
+            if let Some(owner) = db.info_hash_owner(info_hash)? {
+                if owner != subscription_id {
+                    return Ok(SubmitOutcome::Deduplicated {
+                        info_hash: info_hash.to_string(),
+                        owner,
+                    });
+                }
+            }
+        }
 
         if verbose {
             info!("提交 magnet 到 CloudDrive2");
         }
 
         self.cd_client
-            .add_offline_files(vec![magnet.clone()], target_folder)
+            .add_offline_files(vec![magnet], target_folder)
             .await?;
-        Ok(normalize_magnet_info_hash(&magnet))
+        Ok(SubmitOutcome::Submitted(info_hash))
     }
+}
+
+/// Outcome of resolving one RSS item into a CloudDrive submission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SubmitOutcome {
+    /// A new offline task was created; carries the normalized v1 BTIH if the
+    /// magnet exposed one.
+    Submitted(Option<String>),
+    /// Another subscription already submitted this BTIH, so nothing was sent.
+    Deduplicated { info_hash: String, owner: i64 },
 }
 
 fn normalize_magnet_info_hash(magnet: &str) -> Option<String> {
@@ -315,5 +369,263 @@ mod tests {
             0
         );
         assert_eq!(submissions.load(Ordering::SeqCst), 0);
+    }
+
+    /// Feed client that always serves the same body, so each subscription can
+    /// be driven with its own item set.
+    struct FixedHttp(String);
+
+    #[async_trait]
+    impl HttpClientTrait for FixedHttp {
+        async fn get(&self, _: &str) -> Result<String> {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// BTIH shared by the cross-subscription duplication tests, in the mixed
+    /// casing CloudDrive reports and the lowercase form the database stores.
+    const SHARED_BTIH: &str = "ABCDEF1234567890ABCDEF1234567890ABCDEF12";
+    const SHARED_BTIH_LOWER: &str = "abcdef1234567890abcdef1234567890abcdef12";
+
+    /// Magnet link carrying exactly one v1 BTIH.
+    fn btih_magnet(btih: &str) -> String {
+        format!("magnet:?xt=urn:btih:{btih}")
+    }
+
+    /// Build a minimal RSS feed; each entry is `(guid, enclosure url)`.
+    fn feed(entries: &[(&str, &str)]) -> String {
+        let items = entries
+            .iter()
+            .map(|(guid, url)| {
+                format!(
+                    "<item><title>{guid}</title><guid>{guid}</guid><enclosure url=\"{url}\" /></item>"
+                )
+            })
+            .collect::<String>();
+        format!("<rss><channel>{items}</channel></rss>")
+    }
+
+    fn processor_for(feed_body: String, submissions: Arc<AtomicUsize>) -> RssProcessor {
+        RssProcessor::new(
+            Arc::new(FixedHttp(feed_body)),
+            Arc::new(CountingCloud(submissions)),
+        )
+    }
+
+    #[tokio::test]
+    async fn same_btih_from_two_subscriptions_submits_offline_task_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = RssDatabase::new(&directory.path().join("rss.db")).unwrap();
+        let first = db
+            .add_subscription("https://example.test/first.rss", None, "/first", 300)
+            .unwrap();
+        let second = db
+            .add_subscription("https://example.test/second.rss", None, "/second", 300)
+            .unwrap();
+
+        let submissions = Arc::new(AtomicUsize::new(0));
+        let magnet = btih_magnet(SHARED_BTIH);
+        let first_processor = processor_for(
+            feed(&[("first-entry", magnet.as_str())]),
+            submissions.clone(),
+        );
+        let second_processor = processor_for(
+            feed(&[("second-entry", magnet.as_str())]),
+            submissions.clone(),
+        );
+
+        assert_eq!(
+            first_processor
+                .process_subscription(
+                    &db,
+                    first,
+                    "https://example.test/first.rss",
+                    &None,
+                    "/first",
+                    false,
+                )
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            second_processor
+                .process_subscription(
+                    &db,
+                    second,
+                    "https://example.test/second.rss",
+                    &None,
+                    "/second",
+                    false,
+                )
+                .await
+                .unwrap(),
+            0
+        );
+
+        // The second feed sees the BTIH is already owned and submits nothing.
+        assert_eq!(submissions.load(Ordering::SeqCst), 1);
+        assert_eq!(db.info_hash_owner(SHARED_BTIH_LOWER).unwrap(), Some(first));
+        let tasks = db.list_download_tasks(first, None).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].info_hash.as_deref(), Some(SHARED_BTIH_LOWER));
+
+        // Both items are marked processed so neither feed retries the entry,
+        // but the deduplicated subscription must not own a download task for
+        // a torrent another subscription submitted.
+        assert!(db.is_item_processed(first, "first-entry").unwrap());
+        assert!(db.is_item_processed(second, "second-entry").unwrap());
+        assert!(db.list_download_tasks(second, None).unwrap().is_empty());
+
+        // A later scheduler pass stays quiet for both subscriptions.
+        assert_eq!(
+            first_processor
+                .process_subscription(
+                    &db,
+                    first,
+                    "https://example.test/first.rss",
+                    &None,
+                    "/first",
+                    false,
+                )
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            second_processor
+                .process_subscription(
+                    &db,
+                    second,
+                    "https://example.test/second.rss",
+                    &None,
+                    "/second",
+                    false,
+                )
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(submissions.load(Ordering::SeqCst), 1);
+    }
+
+    /// Existing contract, deliberately unchanged: one subscription is still
+    /// deduplicated by `item_hash` alone, so two entries with distinct guids
+    /// but the same BTIH are both submitted (the cross-subscription BTIH rule
+    /// never overrides the per-subscription behavior). A second pass submits
+    /// nothing because both item hashes are already recorded.
+    #[tokio::test]
+    async fn same_subscription_duplicate_btih_keeps_item_hash_dedupe() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = RssDatabase::new(&directory.path().join("rss.db")).unwrap();
+        let subscription = db
+            .add_subscription("https://example.test/repost.rss", None, "/source", 300)
+            .unwrap();
+
+        let submissions = Arc::new(AtomicUsize::new(0));
+        let magnet = btih_magnet(SHARED_BTIH);
+        let processor = processor_for(
+            feed(&[
+                ("episode-1", magnet.as_str()),
+                ("episode-1-repost", magnet.as_str()),
+            ]),
+            submissions.clone(),
+        );
+
+        assert_eq!(
+            processor
+                .process_subscription(
+                    &db,
+                    subscription,
+                    "https://example.test/repost.rss",
+                    &None,
+                    "/source",
+                    false,
+                )
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(submissions.load(Ordering::SeqCst), 2);
+        assert_eq!(db.list_processed_items(subscription).unwrap().len(), 2);
+
+        assert_eq!(
+            processor
+                .process_subscription(
+                    &db,
+                    subscription,
+                    "https://example.test/repost.rss",
+                    &None,
+                    "/source",
+                    false,
+                )
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(submissions.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn items_without_a_v1_btih_are_never_deduplicated() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = RssDatabase::new(&directory.path().join("rss.db")).unwrap();
+        let first = db
+            .add_subscription("https://example.test/v2-only.rss", None, "/first", 300)
+            .unwrap();
+        let second = db
+            .add_subscription("https://example.test/bare.rss", None, "/second", 300)
+            .unwrap();
+
+        let submissions = Arc::new(AtomicUsize::new(0));
+        // No `xt=urn:btih:` at all: a bare magnet and a magnet whose xt is a
+        // v2 multihash both normalize to "no v1 BTIH".
+        let first_processor = processor_for(
+            feed(&[("v2-entry", "magnet:?dn=Show&amp;xt=urn:btmh:1220caf1")]),
+            submissions.clone(),
+        );
+        let second_processor = processor_for(
+            feed(&[("bare-entry", "magnet:?dn=Show")]),
+            submissions.clone(),
+        );
+
+        assert_eq!(
+            first_processor
+                .process_subscription(
+                    &db,
+                    first,
+                    "https://example.test/v2-only.rss",
+                    &None,
+                    "/first",
+                    false,
+                )
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            second_processor
+                .process_subscription(
+                    &db,
+                    second,
+                    "https://example.test/bare.rss",
+                    &None,
+                    "/second",
+                    false,
+                )
+                .await
+                .unwrap(),
+            1
+        );
+
+        assert_eq!(submissions.load(Ordering::SeqCst), 2);
+        assert_eq!(db.info_hash_owner("").unwrap(), None);
+        assert!(db
+            .list_download_tasks(first, None)
+            .unwrap()
+            .first()
+            .unwrap()
+            .info_hash
+            .is_none());
     }
 }
