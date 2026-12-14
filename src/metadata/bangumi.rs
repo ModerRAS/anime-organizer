@@ -729,6 +729,11 @@ impl BangumiClient {
         }
 
         if let Some(path) = self.resolve_existing_dump_path() {
+            // 显式传入的 `--metadata-source` 是权威数据源：既不做远端版本检查，
+            // 也不静默换成官方 dump，否则用户拿到的是线上数据而不是自己指定的那份。
+            if self.explicit_source_is_file() {
+                return self.load_dump(&path);
+            }
             if self.dump_refresh_due().await {
                 if let Ok(fresh) = self.download_dump().await {
                     return self.load_dump(&fresh);
@@ -762,6 +767,13 @@ impl BangumiClient {
             Ok(latest) => !latest.name.is_empty() && latest.name != version,
             Err(_) => false,
         }
+    }
+
+    /// 显式指定的 dump（`--metadata-source`）是否指向一个真实存在的文件。
+    fn explicit_source_is_file(&self) -> bool {
+        self.source_path
+            .as_deref()
+            .is_some_and(|path| path.is_file() || path.join(SUBJECT_DUMP_FILENAME).is_file())
     }
 
     fn index_len(&self) -> Result<Option<usize>> {
