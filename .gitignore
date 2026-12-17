@@ -33,5 +33,6 @@ bangumi-archive
 /output/
 /nul
 .ralph/
+installer/output/
 
 .pi/

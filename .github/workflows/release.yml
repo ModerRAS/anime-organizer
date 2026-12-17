@@ -111,7 +111,7 @@ jobs:
         if: matrix.os == 'windows-latest'
         run: |
           cd target/${{ matrix.target }}/release
-          7z a ../../../aniorg-${{ matrix.target }}.zip aniorg.exe ${{ matrix.extra_files }}
+          7z a ../../../aniorg-${{ matrix.target }}.zip aniorg.exe aniorg-tray.exe ${{ matrix.extra_files }}
           cd ../../..
           $archive = "aniorg-${{ matrix.target }}.zip"
           $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLower()
@@ -126,9 +126,57 @@ jobs:
             aniorg-${{ matrix.target }}.${{ matrix.archive }}
             aniorg-${{ matrix.target }}.${{ matrix.archive }}.sha256
 
+  windows-installer:
+    name: Build Windows installer
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Windows build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: aniorg-x86_64-pc-windows-msvc
+          path: windows-artifact
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --no-progress -y
+
+      - name: Prepare installer source directory
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path installer-source | Out-Null
+          $zip = Get-ChildItem windows-artifact -Filter '*.zip' | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $zip) { throw 'Windows build archive not found' }
+          Expand-Archive -Path $zip -DestinationPath installer-source -Force
+          Get-ChildItem installer-source | Select-Object Name, Length
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $appVersion = '${{ github.ref_name }}' -replace '^[vV]', ''
+          $build = if ($appVersion -match '\+(\d+)$') { $Matches[1] } else { '0' }
+          .\installer\build.ps1 -AppVersion $appVersion -BuildNumber $build -SourceDir (Resolve-Path installer-source) -OutputDir (Join-Path $PWD 'installer-output')
+
+      - name: Smoke test installer
+        shell: pwsh
+        run: |
+          .\installer\smoke-test.ps1 -OutputDir (Join-Path $PWD 'installer-output')
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aniorg-setup-${{ github.ref_name }}-x64
+          path: |
+            installer-output/aniorg-setup-*-x64.exe
+            installer-output/aniorg-setup-*-x64.exe.sha256
+
   release:
     name: Create Release
-    needs: build
+    needs:
+      - build
+      - windows-installer
     runs-on: ubuntu-latest
     permissions:
       contents: write

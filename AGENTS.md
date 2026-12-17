@@ -29,6 +29,8 @@ Rust CLI工具，批量整理动漫视频文件（硬链接/移动/复制），�
 |------|----------|-------|
 | 添加新CLI参数 | src/main.rs | clap derive，`OrganizeArgs`/`Commands` |
 | 程序自身更新 | src/self_update.rs、src/daemon/app_update.rs | GitHub Release、SHA256、同目录替换；`aniorg update` |
+| Windows 托盘应用 | src/bin/aniorg_tray/ | 托盘图标、daemon 守护/日志、开机自启；仅 Windows 编译 |
+| Windows 安装包 | installer/ | Inno Setup `.iss`、构建与静默安装冒烟脚本 |
 | 修改文件名解析规则 | src/parser.rs | `ANIME_FILE_REGEX` |
 | 文件操作逻辑 | src/organizer.rs | `FileOrganizer::organize_to_dir` |
 | 新增错误类型 | src/error.rs | thiserror枚举 |

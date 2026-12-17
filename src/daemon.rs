@@ -36,6 +36,7 @@ pub(crate) struct DaemonState {
     pub(crate) wake: mpsc::Sender<()>,
     pub(crate) worker: Arc<Mutex<WorkerSnapshot>>,
     pub(crate) cancel_requested: Arc<AtomicBool>,
+    pub(crate) shutdown: Arc<tokio::sync::Notify>,
     #[cfg(feature = "self-update")]
     pub(crate) app_update: Arc<Mutex<app_update::AppUpdateStatus>>,
     #[cfg(feature = "self-update")]
@@ -70,6 +71,7 @@ pub(crate) fn run() -> Result<(), AppError> {
         wake: wake_tx.clone(),
         worker: worker.clone(),
         cancel_requested: cancel_requested.clone(),
+        shutdown: Arc::new(tokio::sync::Notify::new()),
         #[cfg(feature = "self-update")]
         app_update: Arc::new(Mutex::new(app_update::initial_status())),
         #[cfg(feature = "self-update")]
@@ -118,9 +120,10 @@ async fn run_http(state: Arc<DaemonState>) -> Result<(), AppError> {
         state.wake.clone(),
     );
 
+    let shutdown = state.shutdown.clone();
     let server = axum::serve(listener, api::router(state));
     server
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown_signal(shutdown))
         .await
         .map_err(|error| AppError::MetadataFetchError(format!("daemon HTTP 服务失败: {error}")))
 }
@@ -141,8 +144,11 @@ fn start_animeatlas_refresh_scheduler() {
     }));
 }
 
-async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+async fn shutdown_signal(shutdown: Arc<tokio::sync::Notify>) {
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = shutdown.notified() => {}
+    }
 }
 
 #[cfg(feature = "metadata")]

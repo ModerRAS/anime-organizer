@@ -130,7 +130,7 @@ jobs:
         if: matrix.os == 'windows-latest'
         run: |
           cd target/${{ matrix.target }}/release
-          7z a ../../../${{ env.ARCHIVE_NAME }}.zip aniorg.exe
+          7z a ../../../${{ env.ARCHIVE_NAME }}.zip aniorg.exe aniorg-tray.exe
           cd ../../..
           $archive = "${{ env.ARCHIVE_NAME }}.zip"
           $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLower()

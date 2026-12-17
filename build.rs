@@ -1,4 +1,17 @@
 fn main() {
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os == "windows" {
+        let mut resource = winres::WindowsResource::new();
+        resource.set_icon("assets/win/aniorg.ico");
+        resource.set("ProductName", "anime-organizer");
+        resource.set("FileDescription", "anime-organizer");
+        resource.set("CompanyName", "ModerRAS");
+        resource.set("LegalCopyright", "AGPL-3.0");
+        resource
+            .compile()
+            .expect("failed to compile Windows resources");
+    }
+
     #[cfg(all(windows, feature = "anifilebert"))]
     {
         // Pyke's Windows ORT packages are built with DirectML support even for CPU use.

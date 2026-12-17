@@ -30,6 +30,7 @@ pub(crate) fn router(state: Arc<DaemonState>) -> Router {
     let mut router = Router::new()
         .route("/api/v1/health", get(health))
         .route("/api/v1/status", get(status))
+        .route("/api/v1/shutdown", post(shutdown_daemon))
         .route("/api/v1/capabilities", get(capabilities))
         .route("/api/v1/jobs", post(enqueue).get(list_jobs))
         .route("/api/v1/jobs/:id", get(get_job).delete(cancel_job))
@@ -189,6 +190,15 @@ async fn health() -> Json<HealthResponse> {
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
     })
+}
+
+async fn shutdown_daemon(State(state): State<Arc<DaemonState>>) -> Response {
+    state.shutdown.notify_one();
+    (
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({ "status": "stopping" })),
+    )
+        .into_response()
 }
 
 #[derive(Debug, Serialize)]
@@ -1683,6 +1693,7 @@ mod tests {
                     wake,
                     worker: Arc::new(Mutex::new(WorkerSnapshot::default())),
                     cancel_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    shutdown: Arc::new(tokio::sync::Notify::new()),
                     #[cfg(feature = "self-update")]
                     app_update: Arc::new(Mutex::new(
                         crate::daemon::app_update::AppUpdateStatus::starting(),
@@ -1719,6 +1730,20 @@ mod tests {
                 )
                 .unwrap()
                 .id
+        }
+
+        #[tokio::test]
+        async fn shutdown_handler_returns_accepted_and_notifies() {
+            let directory = tempdir().unwrap();
+            let (state, _) = test_state(directory.path());
+            let notified = state.shutdown.notified();
+            let response = shutdown_daemon(State(state.clone())).await;
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            tokio::time::timeout(Duration::from_secs(1), notified)
+                .await
+                .expect("shutdown notification");
+            let body = body_text(response).await;
+            assert!(body.contains("\"status\":\"stopping\""));
         }
 
         #[tokio::test]

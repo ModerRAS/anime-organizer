@@ -83,6 +83,8 @@ cargo build --release --features "anifilebert-directml"
 
 编译后的二进制文件位于 `target/release/aniorg`。`ANIORG_BERT_PROVIDER=cpu|auto|directml-gpu|directml-npu|directml-any` 控制 ONNX Runtime provider；`ANIORG_DIRECTML_DEVICE_ID=0` 可指定 DirectML 设备。未启用 `anifilebert-directml` 时默认 CPU；启用后默认 `auto`，会先尝试 DirectML GPU，失败则回退 CPU。CPU 线程数可用 `ANIORG_ORT_INTRA_THREADS` 和 `ANIORG_ORT_INTER_THREADS` 调整，默认均为 `1`。`anifilebert-amd-npu` 仍可用，是 `anifilebert-directml` 的兼容别名；VitisAI 需要额外的 ONNX Runtime provider 包，未放入默认构建。
 
+Windows 构建还会在 `target/<triple>/release/` 生成托盘应用 `aniorg-tray.exe`，与 `aniorg.exe` 放在同一目录使用。
+
 如果本机默认是 GNU Rust 工具链，Windows 上验证 AniFileBERT/DirectML 时请显式指定 MSVC `rustc`。若 ONNX Runtime 在本地链接阶段报错，可将 `ORT_LIB_LOCATION` 指向解压后的 ORT 目录，并设置 `ORT_PREFER_DYNAMIC_LINK=1` 改走 import-lib/dll 路线。
 
 ### 程序自身更新
@@ -111,6 +113,14 @@ Windows 使用以下唯一入口启动本地 daemon：
 ```powershell
 aniorg.exe --daemon
 ```
+
+### Windows 托盘应用与安装包
+
+Windows 用户可双击同目录的 `aniorg-tray.exe` 使用托盘应用（无控制台窗口）：它会自动探测并接管已在运行的 daemon，没有则启动 `aniorg.exe --daemon`，并把 daemon 的 stdout/stderr 写入 `%LOCALAPPDATA%\anime-organizer\logs\daemon.log`。右键菜单提供打开 WebUI、启动/停止/重启 daemon、打开日志、开机自动启动和退出；有任务运行时会阻止停止/重启/退出。左键单击或再次双击托盘程序会在浏览器打开 WebUI。`aniorg-tray.exe --stop` 用于脚本或安装器静默停止 daemon 和托盘。
+
+GitHub Actions 的 Windows 构建会额外产出 `aniorg-setup-<version>-x64.exe` 及其 `.sha256`：这是按用户安装的 Inno Setup 安装包（`%LOCALAPPDATA%\Programs\anime-organizer`，无需管理员权限），包含 `aniorg.exe`、`aniorg-tray.exe` 和 `DirectML.dll`，安装时可选开机自启/桌面快捷方式，升级或卸载会先停止正在运行的托盘和 daemon，不会删除 `%LOCALAPPDATA%\anime-organizer` 下的用户数据。daemon 自更新仍只替换 `aniorg.exe` 和 DLL；托盘程序随新的安装包升级。本地构建安装包需要 Inno Setup 6，可运行 `installer\build.ps1 -AppVersion 1.0.0+124 -BuildNumber 124 -SourceDir target\release`。
+
+`POST /api/v1/shutdown` 是托盘使用的本机优雅停止接口，返回 202 并在当前任务边界后退出 daemon；WebAPI 仍仅允许本机 WebUI 来源。
 
 WebUI 和 typed WebAPI 仅监听 `http://127.0.0.1:32145/`。有限任务由一个持久化 worker 串行执行；daemon 数据位于 `%LOCALAPPDATA%\anime-organizer\daemon.db`。CloudDrive token 以及 CloudDrive/WebDAV 用户名和密码依赖当前 Windows 用户对该目录的 ACL 保护，以明文存储在本地数据库中，但不会由 API 返回，也不会写入浏览器存储。v1 仅适用于受信任的本机单用户环境。
 
@@ -869,6 +879,14 @@ On Windows, start the local daemon through its single entry point:
 ```powershell
 aniorg.exe --daemon
 ```
+
+### Windows tray app and installer
+
+Double-click `aniorg-tray.exe` beside `aniorg.exe` to run the Windows tray app without a console window. It attaches to an existing healthy daemon or starts `aniorg.exe --daemon`, redirects daemon stdout/stderr to `%LOCALAPPDATA%\anime-organizer\logs\daemon.log`, supervises crashes/restarts, and offers a tray menu for opening the WebUI, starting/stopping/restarting the daemon, opening logs, toggling sign-in autostart, and exiting. Stop, restart, and exit are refused while a job is active. Left-clicking the icon or launching the tray app again opens the WebUI. `aniorg-tray.exe --stop` is the silent stop hook used by installers and scripts.
+
+Windows builds in GitHub Actions also publish `aniorg-setup-<version>-x64.exe` with a `.sha256`: an Inno Setup per-user installer (`%LOCALAPPDATA%\Programs\anime-organizer`, no administrator rights required) containing `aniorg.exe`, `aniorg-tray.exe`, and `DirectML.dll`. It offers autostart and desktop shortcut options; upgrades and uninstalls stop the tray/daemon first and preserve user data under `%LOCALAPPDATA%\anime-organizer`. Daemon self-update still replaces only `aniorg.exe` and DLLs; the tray app is upgraded through the installer. Building the installer locally requires Inno Setup 6: `installer\build.ps1 -AppVersion 1.0.0+124 -BuildNumber 124 -SourceDir target\release`.
+
+`POST /api/v1/shutdown` is the local graceful shutdown endpoint used by the tray: it returns 202 and lets the daemon exit after the current job boundary. The API remains restricted to local WebUI origins.
 
 The WebUI and typed WebAPI listen only on `http://127.0.0.1:32145/`. One durable worker executes finite jobs serially, with daemon state stored in `%LOCALAPPDATA%\anime-organizer\daemon.db`. CloudDrive tokens and CloudDrive/WebDAV usernames and passwords rely on the current Windows user's ACL and are stored as plaintext in that local database; they are never returned by the API or stored in the browser. v1 is intended only for a trusted, single-user local machine.
 
