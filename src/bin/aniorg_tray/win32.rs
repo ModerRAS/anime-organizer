@@ -24,10 +24,11 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    FindWindowW, GetCursorPos, GetMessageW, LoadCursorW, LoadIconW, MessageBoxW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
-    TrackPopupMenuEx, TranslateMessage, IDC_ARROW, IDI_APPLICATION, MB_ICONERROR, MB_OK,
-    MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SW_SHOWNORMAL, TPM_NONOTIFY,
+    FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics, LoadCursorW, LoadIconW, LoadImageW,
+    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+    SetForegroundWindow, TrackPopupMenuEx, TranslateMessage, IDC_ARROW, IDI_APPLICATION,
+    IMAGE_ICON, LR_DEFAULTCOLOR, MB_ICONERROR, MB_OK, MF_CHECKED, MF_DISABLED, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, SM_CYSMICON, SW_SHOWNORMAL, TPM_NONOTIFY,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
     WM_RBUTTONUP, WNDCLASSEXW,
 };
@@ -243,7 +244,16 @@ fn run_tray() -> i32 {
 fn load_icon() -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {
     unsafe {
         let module = GetModuleHandleW(null());
-        let icon = LoadIconW(module, 1usize as PCWSTR);
+        let cx = GetSystemMetrics(SM_CXSMICON);
+        let cy = GetSystemMetrics(SM_CYSMICON);
+        let icon = LoadImageW(
+            module,
+            1usize as PCWSTR,
+            IMAGE_ICON,
+            cx,
+            cy,
+            LR_DEFAULTCOLOR,
+        ) as windows_sys::Win32::UI::WindowsAndMessaging::HICON;
         if icon.is_null() {
             LoadIconW(null_mut(), IDI_APPLICATION)
         } else {

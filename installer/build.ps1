@@ -44,6 +44,12 @@ foreach ($name in @('aniorg.exe', 'aniorg-tray.exe')) {
     $path = Join-Path $source $name
     if (-not (Test-Path -LiteralPath $path)) { throw "Missing build output: $path" }
 }
+foreach ($name in @('aniorg.exe', 'aniorg-tray.exe')) {
+    $info = (Get-Item -LiteralPath (Join-Path $source $name)).VersionInfo
+    if ($info.ProductName -ne 'anime-organizer' -or [string]::IsNullOrWhiteSpace($info.FileDescription)) {
+        throw "Win32 resources are missing from $name; verify that build.rs links the compiled resource into every binary"
+    }
+}
 $dll = Join-Path $source 'DirectML.dll'
 if (-not (Test-Path -LiteralPath $dll)) { throw "Missing build output: $dll" }
 
